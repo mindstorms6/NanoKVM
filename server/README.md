@@ -29,6 +29,7 @@ The configuration file path is `/etc/kvm/server.yaml`.
 # Network Settings
 proto: http            # Access protocol. Can be changed to `https` only when certificates are configured. Default is `http`
 host: ""               # The listening address for the HTTP/HTTPS service. If left empty, all network interfaces will be bound
+trustedProxies: []      # Optional reverse-proxy IPs/CIDRs allowed to supply client IP headers; restart after changing
 port:
     http: 80           # The listening port for the HTTP service. Default is `80`
     https: 443         # The listening port for the HTTPS service (effective when HTTPS is enabled). Default is `443`
@@ -162,6 +163,112 @@ this build does not know are preserved and ignored, so a downgrade cannot lock t
 Creating a regular account without naming a grant set keeps that same meaning, so a script that only
 knows about roles gets the account the user role used to create; the account editor seeds a new
 regular account with `console.view` only, and an explicitly empty set really is empty.
+
+## OpenID Connect / Keycloak
+
+Administrators configure **Settings > Account > Login methods**. Password login,
+OpenID Connect, and external MCP API-key authentication have independent switches.
+Existing installations keep password and MCP-key authentication enabled and OIDC
+disabled until configured. The `authentication: enable` setting in `server.yaml`
+must remain enabled; `disable` still bypasses browser authentication entirely.
+
+To configure Keycloak:
+
+1. Create an **OpenID Connect** client in the intended realm. Enable **Standard
+   flow** (authorization code) and set **PKCE Code Challenge Method** to **S256**.
+   Disable implicit flow and direct access grants. A confidential client with
+   **Client authentication** enabled is recommended; public clients also work.
+2. Add the exact valid redirect URI, for example
+   `https://kvm.example.com/api/auth/oidc/callback`. Use the externally visible
+   HTTPS device origin. Keep the browser UI and callback on the same origin;
+   preserve the public host and HTTPS scheme through a trusted reverse proxy.
+3. In NanoKVM, enable OIDC, enter a button name, the realm issuer URL (for example
+   `https://sso.example.com/realms/home`), the client ID, the client secret for a
+   confidential client, and the redirect URI. The realm URL is the issuer, **not**
+   its `.well-known/openid-configuration` endpoint. The server discovers the
+   authorization, token and signing-key endpoints as described in the
+   [Keycloak OIDC documentation](https://www.keycloak.org/securing-apps/oidc-layers).
+   HTTPS with a trusted certificate is required; HTTP is allowed only on loopback
+   for local development. Install private CA certificates into the device's
+   system trust store when needed; TLS verification cannot be disabled.
+4. Create the desired device accounts with their roles and permissions in the
+   account manager. Add an identity link from each Keycloak **user ID** (the ID
+   token's immutable `sub` claim) to its device account. Keycloak shows the ID on
+   the user's details page. Link an enabled administrator before using OIDC only.
+   Every unlinked identity is rejected, including realm administrators. There is
+   no automatic email/username matching, registration, or mapping of realm roles
+   to device administrators. Link more than one subject to the same account only
+   when sharing that account's permissions and session revocation is intended.
+5. Save, sign out, and sign in through the new OIDC button. After signing in as a
+   linked administrator, password login can be switched off. The server requires
+   a working OIDC administrator session with the same provider and links before
+   allowing this; both browser methods cannot be disabled together. To change a
+   provider or its links while using OIDC only, first re-enable password login,
+   save the provider changes, and verify a new OIDC administrator login.
+   Remove all links and save before moving to another issuer. A new issuer
+   or client ID requires a fresh secret or explicit removal of the old one.
+   Use direct discovery, token and signing-key URLs. The server rejects
+   back-channel redirects. Keep the device clock synchronized for token checks.
+
+Links are pinned to one lifetime of a device account. Deleting an account and
+creating another with the same username does not transfer its OIDC access. To
+link that identity to the replacement account, remove the old link and save,
+then add it again and save. Password changes, logout, role and permission edits,
+and disabling/re-enabling an existing account preserve its identity link.
+
+When upgrading from the initial experimental OIDC build, username-only links
+are cleared and password login is re-enabled. Sign in with the existing device
+password, recreate the links, and verify an OIDC administrator login before
+disabling password login again. Provider settings and the saved secret remain.
+
+OIDC uses the authorization-code flow with PKCE S256, a browser-bound single-use
+state, and a nonce. ID tokens are verified against the provider's signing keys,
+issuer, audience, and expiry. Provider access/refresh tokens never reach the web
+app and are not persisted. The device issues its own HttpOnly session cookie,
+expires it no later than the ID token, and checks the current device account and
+permissions on each request. Resetting, disabling, or deleting a device account
+invalidates its federated sessions too. Keycloak user/role changes are observed
+at the next OIDC login; this implementation does not support back-channel logout
+or continuously introspect Keycloak sessions. Signing out ends the device
+session according to `revokeTokensOnLogout`; it leaves the Keycloak SSO session
+active, so signing in again may not prompt for credentials.
+
+OIDC admission allows eight pending logins and twenty starts per minute per
+client IP. Forwarding headers are ignored by default. Behind a reverse proxy,
+set `trustedProxies` in `/etc/kvm/server.yaml` to that proxy's IP or narrow CIDR
+and restart the server. The proxy must overwrite or correctly append the actual
+client address to `X-Forwarded-For`; untrusted prefixes are ignored. Do not trust
+arbitrary clients or all networks. Without this configuration, clients behind
+the same proxy share one budget. Completed and expired flows release their
+pending slots, and recent-source bookkeeping is bounded. These limits prevent
+one peer from exhausting the shared flow pool; distributed denial of service
+still requires network-level controls.
+
+Saving login settings invalidates previous browser sessions and pending OIDC
+flows. The saving administrator receives a replacement session if their method
+and identity remain valid; changing their OIDC provider or links requires signing
+in again. MCP keys are controlled separately by their switch and existing MCP
+service mode. SSH and the internal AI/loopback interface retain their own controls.
+
+Login settings are stored atomically in `/etc/kvm/authentication.json` with mode
+`0600`; the client secret is never returned by the settings API. A blank secret
+field preserves the saved secret for the same issuer and client ID. The
+**Remove the saved secret** switch clears it for a public client. Include this file in device backups.
+
+For recovery from an unavailable provider, use an existing authorized SSH/root
+session or physical access to move `/etc/kvm/authentication.json` aside and
+restart NanoKVM. This restores password and MCP-key method defaults without
+changing account passwords; restore the old file to recover the OIDC settings.
+The physical BOOT-button password reset resets the system password and removes
+`/etc/kvm/pwd`. The server detects this, restores the default device account and
+password login, invalidates previous browser sessions, and clears OIDC account
+links. Provider settings and the MCP-key method switch remain as configured.
+This recovery also works with the original support binary after a server-only
+update. Recreate identity links and verify an OIDC administrator login before
+disabling password login again. Invalid or unreadable files fail closed.
+Valid account files from older releases that lack account IDs are migrated with
+password login enabled and links cleared, preserving the existing passwords.
+Do not set `authentication: disable` to recover an internet-accessible device.
 
 ## Compile & Deploy
 

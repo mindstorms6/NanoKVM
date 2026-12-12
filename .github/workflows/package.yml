@@ -1,15 +1,10 @@
 name: NanoKVM Package
 
-# Builds nanokvm_<version>.tar.gz and the latest.json manifest that the
-# on-device updater consumes (server/service/application/). Pull requests get a
-# uniquely identified, short-lived test artifact. Release publication is a
-# separate, explicit workflow that calls this one for an existing tag.
-#
-# This workflow does NOT publish to cdn.sipeed.com. Uploading latest.json is what
-# actually offers the update to every device in the field, so that step stays
-# manual and deliberate.
-
+# Every main push builds an installable application. Only the Release
+# workflow publishes a stable manifest for devices tracking this fork.
 on:
+  push:
+    branches: [main]
   pull_request:
     branches:
       - main
@@ -27,7 +22,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Version to package, e.g. 2.4.4
+        description: Version to package, e.g. 2.5.401
         required: true
         type: string
   workflow_call:
@@ -62,12 +57,11 @@ jobs:
       version: ${{ steps.version.outputs.version }}
     permissions:
       contents: read
-      packages: read
 
     steps:
       - name: Checkout event ref
         if: inputs.ref == ''
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           # package.sh derives SOURCE_DATE_EPOCH from the commit date.
           fetch-depth: 0
@@ -76,7 +70,7 @@ jobs:
 
       - name: Checkout requested ref
         if: inputs.ref != ''
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -89,20 +83,23 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           INPUT_VERSION: ${{ inputs.version }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          REF_NAME: ${{ github.ref_name }}
+          # Sipeed 2.5.4, first fork release. Update these together on rebase.
+          UPSTREAM_SHA: d8553cf40b476c7d1b3398dbd2a9ccc21cc07cec
+          FORK_VERSION: '2.5.401'
         run: |
           BUILD_SHA=$(git rev-parse HEAD)
           if [ "$EVENT_NAME" = "pull_request" ]; then
             VERSION="0.${PR_NUMBER}.${GITHUB_RUN_NUMBER}"
             SOURCE_SHA="$HEAD_SHA"
-          elif [ -n "$INPUT_VERSION" ]; then
-            VERSION="$INPUT_VERSION"
-            SOURCE_SHA="$BUILD_SHA"
           else
-            VERSION="$REF_NAME"
+            if [ "$(git show -s --format=%P HEAD)" != "$UPSTREAM_SHA" ]; then
+              echo "::error::The fork must be one commit directly on the pinned Sipeed release"
+              exit 1
+            fi
+            VERSION="${INPUT_VERSION:-$FORK_VERSION}"
             SOURCE_SHA="$BUILD_SHA"
           fi
-          if ! echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
             echo "::error::invalid version '$VERSION', expected MAJOR.MINOR.PATCH"
             exit 1
           fi
@@ -130,71 +127,41 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
           df -h /
 
-      - name: Set up Node
-        uses: actions/setup-node@v4
+      - name: Set up Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
         with:
-          node-version: '22'
+          go-version: '1.25.14'
+          cache-dependency-path: server/go.sum
+
+      - name: Test authentication and updates
+        working-directory: server
+        run: go test -race ./authn ./middleware ./service/auth ./service/mcp ./service/application ./utils
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
 
       - name: Set up pnpm
-        run: npm install --global pnpm@11
+        run: npm install --global pnpm@11.25.0
 
       - name: Build frontend
         run: make web
 
-      - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
-        env:
-          GHCR_USER: ${{ github.actor }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          ok=0
-          for attempt in 1 2 3; do
-            if printf '%s' "$GHCR_TOKEN" \
-                 | docker login ghcr.io -u "$GHCR_USER" --password-stdin; then
-              ok=1
-              break
-            fi
-            echo "login attempt $attempt failed, retrying in 15s"
-            sleep 15
-          done
-          if [ "$ok" -ne 1 ]; then
-            echo "::error::could not log in to ghcr.io after 3 attempts"
-            exit 1
-          fi
-
-      - name: Pull builder image
+      - name: Pull pinned public Sipeed builder
         id: image
         env:
-          OWNER: ${{ github.repository_owner }}
+          IMAGE: ghcr.io/sipeed/nanokvm-builder@sha256:f2587cc23d96e50dd1c1bbbd696330d791c57cbcc5016324891fd2cdb4979633
         run: |
-          # GHCR only accepts lowercase repository paths.
-          # shellcheck disable=SC2153 # OWNER is supplied through the step environment.
-          owner=$(echo "$OWNER" | tr '[:upper:]' '[:lower:]')
-          IMAGE_REPO="ghcr.io/$owner/nanokvm-builder"
-          TAGGED_REF="${IMAGE_REPO}:latest"
-          ok=0
           for attempt in 1 2 3; do
-            if docker pull "$TAGGED_REF"; then
-              ok=1
-              break
+            if docker pull "$IMAGE"; then
+              echo "ref=$IMAGE" >> "$GITHUB_OUTPUT"
+              exit 0
             fi
-            echo "pull attempt $attempt failed, retrying in 15s"
             sleep 15
           done
-          if [ "$ok" -ne 1 ]; then
-            echo "::error::could not pull $TAGGED_REF - run the 'Builder Image' workflow first and ensure PR builds can pull it without credentials"
-            exit 1
-          fi
-          RESOLVED_REF=$(docker image inspect --format='{{index .RepoDigests 0}}' "$TAGGED_REF")
-          case "$RESOLVED_REF" in
-            "$IMAGE_REPO"@sha256:*) ;;
-            *)
-              echo "::error::could not resolve immutable digest for $TAGGED_REF (got '$RESOLVED_REF')"
-              exit 1
-              ;;
-          esac
-          echo "Pulled $RESOLVED_REF"
-          echo "ref=$RESOLVED_REF" >> "$GITHUB_OUTPUT"
+          echo "::error::could not pull $IMAGE"
+          exit 1
 
       - name: Build riscv64 artifacts
         run: |
@@ -204,14 +171,6 @@ jobs:
 
       - name: Assemble package
         run: make package VERSION="${{ steps.version.outputs.version }}"
-
-      - name: Compare against the published release
-        # Informational only: highlights what changed relative to what devices
-        # are currently running. Never blocks the build.
-        continue-on-error: true
-        run: |
-          ./scripts/compare-release.sh \
-            "build/release/nanokvm_${{ steps.version.outputs.version }}.tar.gz"
 
       - name: Write build provenance
         env:
@@ -256,6 +215,10 @@ jobs:
           ./scripts/verify-release-assets.sh \
             build/release "${{ steps.version.outputs.version }}"
 
+      - name: Check package with the device updater
+        working-directory: server
+        run: NANOKVM_RELEASE_DIR="$GITHUB_WORKSPACE/build/release" go test -count=1 -run '^TestReleasePackage$' ./service/application
+
       - name: Summary
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -279,12 +242,12 @@ jobs:
             if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
               echo "Upload only the inner tarball through NanoKVM's manual offline update UI."
             else
-              echo "Publishing to \`cdn.sipeed.com/nanokvm/\` is a separate manual step."
+              echo "Only stable GitHub Releases appear on the fork update channel."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: ${{ steps.version.outputs.artifact_name }}
           path: |

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing numeric tag to release, e.g. 2.5.0
+        description: Existing numeric tag to release, e.g. 2.5.401
         required: true
         type: string
       release_action:
@@ -32,7 +32,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -51,7 +51,6 @@ jobs:
     if: inputs.release_action != 'promote-stable'
     permissions:
       contents: read
-      packages: read
     uses: ./.github/workflows/package.yml
     with:
       ref: ${{ needs.validate.outputs.source_sha }}
@@ -69,13 +68,13 @@ jobs:
 
     steps:
       - name: Checkout release tooling
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Download package artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: ${{ needs.package.outputs.artifact_name }}
           path: build/release
@@ -125,7 +124,7 @@ jobs:
           # Backticks below are intentional Markdown, not command substitution.
           # shellcheck disable=SC2016
           NOTES=$(printf '%s\n' \
-            "Application package for NanoKVM ${TAG}." \
+            "NanoKVM OIDC application package ${TAG} for the original RISC-V NanoKVM." \
             '' \
             '### Checksums' \
             '' \
@@ -137,11 +136,13 @@ jobs:
             '' \
             "    ${SHA512}" \
             '' \
-            'To offer this build over OTA, publish it through the separate CDN workflow.')
+            'Upload the tar.gz under Settings → Update for offline installation.' \
+            "For stable updates set the custom server to https://github.com/${GITHUB_REPOSITORY}/releases/latest/download")
 
-          STATE_ARGS=(--prerelease="$IS_PRERELEASE")
           if [ "$IS_PRERELEASE" = true ]; then
-            STATE_ARGS+=(--latest=false)
+            STATE_ARGS=(--prerelease --latest=false)
+          else
+            STATE_ARGS=(--latest)
           fi
 
           ./scripts/verify-release-tag.sh "$TAG" "$SOURCE_SHA" >/dev/null
@@ -165,7 +166,7 @@ jobs:
             echo "- Commit: \`$SOURCE_SHA\`"
             echo "- Action: \`$RELEASE_ACTION\`"
             echo
-            echo 'No CDN object was uploaded.'
+            echo 'The latest stable release is the public update channel.'
           } >> "$GITHUB_STEP_SUMMARY"
 
   promote:
@@ -178,7 +179,7 @@ jobs:
 
     steps:
       - name: Checkout release tooling
-        uses: actions/checkout@v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
           persist-credentials: false

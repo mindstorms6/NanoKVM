@@ -39,7 +39,7 @@ class Http {
         return response.data;
       },
       (error) => {
-        console.log(error);
+        // Axios errors include the request body, which can contain credentials.
         const code = error.response?.status;
         if (code === 401) {
           notifyAuthExpired();

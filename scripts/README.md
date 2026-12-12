@@ -11,6 +11,34 @@ over the air: `nanokvm_<version>.tar.gz` plus its `latest.json` manifest.
 | `verify-release-assets.sh` | Checks the three GitHub Release assets before publishing or promotion. |
 | `verify-release-tag.sh` | Requires an annotated numeric tag whose commit is on `main`. |
 
+## OIDC fork releases
+
+**NanoKVM Package** tests the authentication and updater packages with Go's race
+detector, builds the web UI and RISC-V components, and verifies the release files
+on every push to `main`. It uses a public Sipeed builder pinned by digest. No fork
+registry credentials, device credentials or OIDC client secrets are needed. PRs
+produce test artifacts with version `0.<PR>.<run>`. A push builds an artifact and
+leaves the public update channel unchanged.
+
+1. Keep all fork changes in one commit. For another fix, amend the commit. For a
+   new Sipeed release, rebase that commit onto the peeled release tag. Update
+   `UPSTREAM_SHA` and `FORK_VERSION` in `.github/workflows/package.yml` and amend.
+   The workflow checks the exact parent before building main or a release.
+   Preserve prior release tags and use a lease on the previous main SHA when
+   updating the branch. Check the builder digest when upstream changes the SDK.
+2. Use a new numeric version for each release. For example, use `2.5.401`, then
+   `2.5.402` for fixes on 2.5.4, then `2.5.501` for the first build on 2.5.5.
+   Run **NanoKVM Create Tag** for that version and the full tested commit SHA.
+3. Run **NanoKVM Release** on `main` for the annotated tag. Choose
+   `publish-prerelease` to test an offline package, then `promote-stable` to
+   verify and promote the same assets. Use `publish-stable` for a direct release.
+   Publishing stable changes [the update feed](https://github.com/mindstorms6/NanoKVM/releases/latest/download/latest.json).
+   Action artifacts and prereleases stay out of the stable feed.
+4. Verify that the feed reports the new version and that the archive downloads
+   through the [custom server directory](../README.md#install-or-update).
+   The digest checks transfer integrity. The GitHub account and repository
+   permissions protect both the package and its manifest.
+
 ## What the updater expects
 
 The format is not arbitrary — it is fixed by the on-device updater in
@@ -20,8 +48,8 @@ The format is not arbitrary — it is fixed by the on-device updater in
   only directories and regular files under `nanokvm_<version>/`; links,
   special files, duplicate paths, and path traversal are rejected.
 - **`name` is the file name.** `version.go` builds the download URL as
-  `<base>/<name>`, where `<base>` is `https://cdn.sipeed.com/nanokvm` (or
-  `.../preview` when `/etc/kvm/preview_updates` exists).
+  `<base>/<name>` using the configured custom directory. With the custom server
+  disabled it uses the official stable or preview CDN.
 - **`sha512` is base64, not hex.** `update.go` compares against
   `base64(raw sha512 digest)`. A hex digest will fail verification on device.
 - **`/kvmapp/version`** is what the device reports as its installed version, so
@@ -52,8 +80,8 @@ make web                   # web/dist
 make package VERSION=2.4.4 # build/release/{nanokvm_2.4.4.tar.gz,latest.json}
 ```
 
-In CI this runs as the **NanoKVM Package** workflow. Pull requests and manual
-runs only create Actions artifacts. For a public release, run **NanoKVM Create
+In CI this runs as the **NanoKVM Package** workflow. Pushes, pull requests and manual
+package runs only create Actions artifacts. For a public release, run **NanoKVM Create
 Tag**, then run **NanoKVM Release** and choose prerelease, stable, or promotion.
 Publishing attaches three assets:
 
@@ -66,9 +94,8 @@ published prerelease can be promoted.
 
 The Actions artifact also includes `BUILD_INFO.txt` with the source commit,
 workflow run, immutable builder image digest, and both checksum encodings; that
-provenance file is not attached to the GitHub release. Uploading the tarball and
-`latest.json` to the CDN is what actually offers the update to devices in the
-field, so that step stays manual. `sha256.txt` is only for users verifying a
+provenance file is not attached to the GitHub release. GitHub hosts the fork's stable
+update assets directly. `sha256.txt` is only for users verifying a
 manual download and does not change the on-device `latest.json` contract.
 
 ## Where each file in the package comes from

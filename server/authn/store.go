@@ -2,6 +2,7 @@ package authn
 
 import (
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -42,6 +43,7 @@ var (
 )
 
 type User struct {
+	ID                 string       `json:"id"`
 	Username           string       `json:"username"`
 	PasswordHash       string       `json:"password"`
 	Role               Role         `json:"role"`
@@ -79,14 +81,28 @@ type legacyAccount struct {
 }
 
 type Store struct {
-	path  string
-	mutex sync.RWMutex
+	path     string
+	mutex    sync.Mutex
+	settings *SettingsStore
 }
 
-var DefaultStore = NewStore(AccountFile)
+var DefaultStore = NewStoreWithRecovery(AccountFile, DefaultSettings)
 
 func NewStore(path string) *Store {
 	return &Store{path: path}
+}
+
+// NewStoreWithRecovery couples physical account-file reset to login recovery.
+// It also covers devices still running the original BOOT-button support binary.
+func NewStoreWithRecovery(path string, settings *SettingsStore) *Store {
+	return &Store{path: path, settings: settings}
+}
+
+func (s *Store) Initialize() error {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	_, err := s.loadLocked(true)
+	return err
 }
 
 func IsValidRole(role Role) bool {
@@ -109,10 +125,10 @@ func ValidatePassword(password string) error {
 }
 
 func (s *Store) List() ([]UserInfo, error) {
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
 
-	db, err := s.loadLocked(false)
+	db, err := s.loadLocked(true)
 	if err != nil {
 		return nil, err
 	}
@@ -135,10 +151,10 @@ func (s *Store) List() ([]UserInfo, error) {
 }
 
 func (s *Store) Get(username string) (*User, error) {
-	s.mutex.RLock()
-	defer s.mutex.RUnlock()
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
 
-	db, err := s.loadLocked(false)
+	db, err := s.loadLocked(true)
 	if err != nil {
 		return nil, err
 	}
@@ -190,7 +206,15 @@ func (s *Store) Authenticate(username, password string) (*User, bool, error) {
 }
 
 func (s *Store) ValidateToken(username string, tokenVersion uint64) (*User, error) {
-	user, err := s.Get(username)
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	// A missing account file immediately revokes every active session.
+	// Leave recovery and the expensive default password hash to the next login.
+	db, err := s.loadLocked(false)
+	if err != nil {
+		return nil, err
+	}
+	user, err := findUser(db.Users, username)
 	if err != nil {
 		return nil, err
 	}
@@ -323,8 +347,8 @@ func (s *Store) Update(actor, username string, patch UserPatch) (previous, updat
 	}
 
 	db.Users[index] = user
-	if enabledAdminCount(db.Users) == 0 {
-		return nil, nil, ErrLastAdmin
+	if err := s.checkAdminsLocked(db.Users); err != nil {
+		return nil, nil, err
 	}
 	// Permission and role updates keep the login valid: the principal is rebuilt
 	// from the store on every request, so new grants apply immediately and
@@ -358,8 +382,8 @@ func (s *Store) Delete(actor, username string) error {
 	}
 	users := append([]User(nil), db.Users[:index]...)
 	users = append(users, db.Users[index+1:]...)
-	if enabledAdminCount(users) == 0 {
-		return ErrLastAdmin
+	if err := s.checkAdminsLocked(users); err != nil {
+		return err
 	}
 	db.Users = users
 	return s.saveLocked(db)
@@ -428,18 +452,21 @@ func (s *Store) Revoke(username string) (*User, error) {
 	return cloneUser(&db.Users[index]), nil
 }
 
-func (s *Store) loadLocked(migrate bool) (*database, error) {
+func (s *Store) loadLocked(createIfMissing bool) (*database, error) {
 	data, err := os.ReadFile(s.path)
-	if errors.Is(err, os.ErrNotExist) {
+	if createIfMissing && errors.Is(err, os.ErrNotExist) {
+		if s.settings != nil {
+			if err = s.settings.recoverLocalLogin(); err != nil {
+				return nil, err
+			}
+		}
 		db, defaultErr := defaultDatabase()
 		if defaultErr != nil {
 			return nil, defaultErr
 		}
 		materializePermissions(db)
-		if migrate {
-			if saveErr := s.saveLocked(db); saveErr != nil {
-				return nil, saveErr
-			}
+		if saveErr := s.saveLocked(db); saveErr != nil {
+			return nil, saveErr
 		}
 		return db, nil
 	}
@@ -452,6 +479,22 @@ func (s *Store) loadLocked(migrate bool) (*database, error) {
 		materializePermissions(&db)
 		if err = validateDatabase(&db); err != nil {
 			return nil, err
+		}
+		changed, idErr := materializeAccountIDs(&db)
+		if idErr != nil {
+			return nil, idErr
+		}
+		if changed {
+			// Older releases can rewrite the account file without IDs. Treat
+			// that as a new baseline, never as permission to reattach old links.
+			if s.settings != nil {
+				if err = s.settings.recoverLocalLogin(); err != nil {
+					return nil, err
+				}
+			}
+			if err = s.saveLocked(&db); err != nil {
+				return nil, err
+			}
 		}
 		return &db, nil
 	}
@@ -480,15 +523,21 @@ func (s *Store) loadLocked(migrate bool) (*database, error) {
 		}},
 	}
 	materializePermissions(&db)
-	if migrate {
-		if err = s.saveLocked(&db); err != nil {
+	if s.settings != nil {
+		if err = s.settings.recoverLocalLogin(); err != nil {
 			return nil, err
 		}
+	}
+	if err = s.saveLocked(&db); err != nil {
+		return nil, err
 	}
 	return &db, nil
 }
 
 func (s *Store) saveLocked(db *database) error {
+	if _, err := materializeAccountIDs(db); err != nil {
+		return err
+	}
 	if err := validateDatabase(db); err != nil {
 		return err
 	}
@@ -569,6 +618,24 @@ func newTokenVersion() (uint64, error) {
 			return version, nil
 		}
 	}
+}
+
+// Account IDs identify one lifetime of a local account. Unlike TokenVersion,
+// they survive password changes, logout, grant edits and disable/re-enable.
+func materializeAccountIDs(db *database) (bool, error) {
+	changed := false
+	for i := range db.Users {
+		if db.Users[i].ID != "" {
+			continue
+		}
+		var id [32]byte
+		if _, err := rand.Read(id[:]); err != nil {
+			return false, err
+		}
+		db.Users[i].ID = base64.RawURLEncoding.EncodeToString(id[:])
+		changed = true
+	}
+	return changed, nil
 }
 
 func validateDatabase(db *database) error {

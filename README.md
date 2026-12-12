@@ -1,5 +1,39 @@
 # NanoKVM
 
+## OIDC fork
+
+This fork adds [OpenID Connect and Keycloak login](server/README.md#openid-connect--keycloak)
+to Sipeed NanoKVM 2.5.4. The [application releases](https://github.com/mindstorms6/NanoKVM/releases)
+target the original RISC-V NanoKVM Cube and PCIe. NanoKVM Pro uses different software.
+
+### Install or update
+
+1. Back up the device configuration and keep a working recovery path. In **Settings → Check for Updates**,
+   enable **Custom Update Server** and enter this directory without credentials or a filename.
+
+   ```text
+   https://github.com/mindstorms6/NanoKVM/releases/latest/download
+   ```
+
+2. Save and confirm the custom server. Check the advertised version and start the update.
+   The device fetches `latest.json`, downloads the named archive and checks its SHA-512.
+   It follows GitHub's HTTPS redirects. Allow access to GitHub and its release asset hosts.
+   This setting trusts the fork's release publishers and takes precedence over preview updates.
+   Installation requires confirmation on the device.
+3. If your version lacks the custom server setting, download `nanokvm_<version>.tar.gz` and
+   `sha256.txt` from the [latest stable release](https://github.com/mindstorms6/NanoKVM/releases/latest).
+   In **Offline Updates** enter the SHA-256 hex value and upload the tarball. Then set the
+   custom server for future updates. Leave the archive compressed.
+4. Change the default device password. Configure **Settings → Account → Login methods**.
+   Test a linked administrator in another browser before disabling password login.
+
+A fork version like `2.5.401` means Sipeed `2.5.4` plus fork revision `01`. The updater
+requires three numeric fields and offers only a greater version. To switch back to a lower
+stock version, first restore and test password login, then use an official offline application
+package and disable the custom server. Stock software does not enforce the fork's OIDC settings.
+
+See [release automation](scripts/README.md#oidc-fork-releases) for builds and rebases.
+
 <div align="center">
   <br>
   <img src="https://wiki.sipeed.com/hardware/assets/NanoKVM/introduce/NanoKVM_3.png" alt="NanoKVM" style="margin: 20px 0;">
